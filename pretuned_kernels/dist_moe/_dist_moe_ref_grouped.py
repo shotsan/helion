@@ -226,31 +226,49 @@ class ProjectPlaced(_bindings.Reference):
         owners.copy_(owner.to(owners.dtype))
 
     def eager(self, arguments: Arguments) -> Callable[[], object]:
-        a, weight, offsets, routes, owners, dest0, dest1 = arguments.values
+        a, weight, offsets = arguments.values[:3]
         live = runs(offsets, a.size(0))
-        slots, width = dest0.size(0), routes.size(1)
-        # Which rows each destination takes is read from the routes here, on
-        # the host; the call then scatters without a data-dependent shape.
-        code, owner = routes.cpu().long(), owners.cpu().long()
-        plan = []
-        for expert, (lo, hi) in enumerate(live):
-            m = torch.arange(hi - lo)
-            mine = code[expert, : hi - lo]
-            offset = mine % slots
-            placed = []
-            for peer in range(2):
-                belongs = (mine // slots == peer) & (
-                    owner[peer, offset] == expert * width + m
-                )
-                placed.append((m[belongs].to(a.device), offset[belongs].to(a.device)))
-            plan.append((expert, lo, hi, placed))
 
-        def program() -> tuple[torch.Tensor, torch.Tensor]:
-            for expert, lo, hi, placed in plan:
-                # One projection an expert, as the kernel's.
-                value = _project(a[lo:hi], weight[expert])
+        def project(expert: int, count: int) -> torch.Tensor:
+            lo = live[expert][0]
+            return _project(a[lo : lo + count], weight[expert])
+
+        return peer_projection_program(arguments, [hi - lo for lo, hi in live], project)
+
+
+def peer_projection_program(
+    arguments: Arguments,
+    counts: list[int],
+    project: Callable[[int, int], torch.Tensor],
+) -> Callable[[], tuple[torch.Tensor, torch.Tensor]]:
+    """Project each expert and scatter rows to the peer slots that own them."""
+    routes, owners = arguments["routes"], arguments["owners"]
+    dest0, dest1 = arguments["dest0"], arguments["dest1"]
+    slots, width = dest0.size(0), routes.size(1)
+    # Which rows each destination takes is read from the routes here, on
+    # the host; the call then scatters without a data-dependent shape.
+    code, owner = routes.cpu().long(), owners.cpu().long()
+    plan = []
+    for expert, count in enumerate(counts):
+        m = torch.arange(count)
+        mine = code[expert, :count]
+        offset = mine % slots
+        placed = []
+        for peer in range(2):
+            belongs = (mine // slots == peer) & (
+                owner[peer, offset] == expert * width + m
+            )
+            placed.append(
+                (m[belongs].to(routes.device), offset[belongs].to(routes.device))
+            )
+        plan.append(placed)
+
+    def program() -> tuple[torch.Tensor, torch.Tensor]:
+        for expert, (count, placed) in enumerate(zip(counts, plan, strict=True)):
+            if count:
+                value = project(expert, count)
                 for dest, (rows, where) in zip((dest0, dest1), placed, strict=True):
                     dest[where] = value[rows]
-            return dest0, dest1
+        return dest0, dest1
 
-        return program
+    return program
