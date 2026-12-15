@@ -19,7 +19,8 @@ the plain C entry point cannot take; verifies the SASS checks the kernel
 declares; and exports it (``_export_c``).  The :class:`CuteKernelExport` it
 returns names the files, the entry point and its parameters, and what every
 call must match: each tensor's dtype, sizes, strides and pointer alignment,
-and the pairs of tensors that must not overlap.  The kernel was compiled for
+and the pairs of tensors that must not overlap (of which the kernel writes
+one: tensors it only reads may overlap).  The kernel was compiled for
 exactly these, so a call that does not match them must not launch: the
 program checks them before each call (:meth:`CuteKernelExport.launch` runs a
 call from Python with the same checks).
@@ -57,6 +58,8 @@ from typing import cast
 
 import sympy
 import torch
+from torch._dynamo.source import TensorProperty
+from torch._dynamo.source import TensorPropertySource
 from torch._subclasses.fake_tensor import FakeTensor
 from torch._subclasses.fake_tensor import unset_fake_temporarily
 from torch.multiprocessing.reductions import StorageWeakRef
@@ -82,6 +85,7 @@ if TYPE_CHECKING:
     from torch._guards import Source
     from torch._ops import OpOverload
 
+    from ..._compiler.compile_environment import RuntimeInputSpecialization
     from ..kernel import BoundKernel
     from ..kernel import Kernel
 
@@ -140,7 +144,8 @@ class CuteLaunch:
     min_alignments: tuple[int | None, ...] = ()
     #: Pairs of argument positions whose tensors must not overlap: a tensor
     #: the host code allocates and every other tensor, and the tensors of
-    #: arguments the binding found apart (``_capture``).
+    #: arguments the binding found apart of which the kernel may write one
+    #: (``_capture``, ``_written_storages``).
     disjoint: tuple[tuple[int, int], ...] = ()
     #: The host function whose run made the launch: the kernel's host code,
     #: which takes the kernel's arguments and the launcher
@@ -252,13 +257,39 @@ class CuteKernelTensor:
     #: The position of the tensor among the launch's arguments.
     index: int
     dtype: torch.dtype
-    #: The sizes, None for the runtime size M, and the strides.
+    #: The sizes, None for the runtime size M.
     shape: tuple[int | None, ...]
-    stride: tuple[int, ...]
+    #: The strides, None for one that is an expression of M (a dense layout
+    #: over a dimension that holds M: :attr:`stride_c`, :meth:`stride_at`).
+    stride: tuple[int | None, ...]
+    #: Each stride as an integer expression of M's symbol, and as C on
+    #: ``int64_t m`` (printed when the export runs), for a tensor with a stride
+    #: of M (``_c_export_dynamic``); None when every stride is static.
+    _stride: tuple[sympy.Expr, ...] | None = field(default=None, repr=False)
+    _symbol: sympy.Symbol | None = field(default=None, repr=False)
+    _stride_c: tuple[str, ...] | None = field(default=None, repr=False, compare=False)
 
     def at(self, m: int | None) -> tuple[int, ...]:
         """The sizes at M = ``m`` (None for an export of fixed shapes)."""
         return tuple(cast("int", m) if size is None else size for size in self.shape)
+
+    def stride_at(self, m: int | None) -> tuple[int, ...]:
+        """The strides at M = ``m`` (None for an export of fixed shapes)."""
+        if self._stride is None:
+            return cast("tuple[int, ...]", self.stride)
+        return tuple(
+            int(expr.xreplace({self._symbol: sympy.Integer(cast("int", m))}))
+            for expr in self._stride
+        )
+
+    @property
+    def stride_c(self) -> tuple[str, ...]:
+        """Every dimension's stride as a C expression of ``int64_t m``, as
+        :attr:`CuteKernelLaunch.grid` gives the grid: ``INT64_C(n)`` for a
+        static one."""
+        if self._stride_c is None:
+            return tuple(f"INT64_C({stride})" for stride in self.stride)
+        return self._stride_c
 
 
 @dataclass(frozen=True)
@@ -313,8 +344,11 @@ class CuteKernelLaunch:
     #: The launch's scalar arguments as it was recorded.
     scalars: tuple[CuteCScalar, ...]
     #: Pairs of launch argument positions whose tensors' memory
-    #: (:attr:`CuteCTensor.byte_span` from the data pointer) must not
-    #: overlap: the kernel reads and writes them as distinct tensors.
+    #: (:attr:`CuteCTensor.byte_span` from the data pointer, the declared
+    #: sizes and strides) must not overlap: the kernel writes one of them
+    #: (a tensor the host code allocates counts as written) and reads or
+    #: writes the other as a distinct tensor.  Two tensors the kernel only
+    #: reads may overlap.
     disjoint_tensors: tuple[tuple[int, int], ...]
     #: The grid the entry point is called with, as C expressions of
     #: ``int64_t m``: constants for an export of fixed shapes.  An
@@ -575,9 +609,10 @@ class CuteKernelExport:
         after ``count``, its runtime scalars (:attr:`scalars`) as the entry
         point takes them: none for an export by ranges of M, which computes
         its integers from M.  It checks each tensor against the dtype, layout
-        and pointer alignment the launch was compiled for and the pairs that
-        must not overlap, picks the range's launch by M, loads the kernel
-        module once and calls the entry point on the current CUDA device.  A
+        (its sizes and strides at the call's M) and pointer alignment the
+        launch was compiled for and the pairs that must not overlap, picks
+        the range's launch by M, loads the kernel module once and calls the
+        entry point on the current CUDA device.  A
         program includes it in one translation unit, before the export
         headers, and links each launch's object and the CUDA runtime forwards
         (:func:`build_cuda_runtime_forwards`)."""
@@ -628,7 +663,7 @@ class CuteKernelExport:
             compiled = {fact.index: fact for fact in launch.tensors}
             tensors = tuple(
                 dataclasses.replace(
-                    compiled[fact.index], shape=fact.at(m), stride=fact.stride
+                    compiled[fact.index], shape=fact.at(m), stride=fact.stride_at(m)
                 )
                 for fact in self.tensors
             )
@@ -1028,7 +1063,8 @@ def export_cute_kernel_to_c(
     ``torch.export`` program's, or :func:`symbolic_arguments`'s from
     ``torch.export.Dim``), the export is by ranges of M,
     of a kernel defined with ``static_shapes=False`` whose every other size
-    and every stride is fixed: one launch per config, ``<prefix>_r<i>`` for
+    is fixed, and every stride fixed or an expression of M (a dense layout
+    over a dimension that holds M): one launch per config, ``<prefix>_r<i>`` for
     the ``i``-th distinct one, each serving the ranges of M ``configs``
     gives it, ``[(first, last, config), ...]`` ascending without gaps from
     the program's smallest M to its largest (``last`` None: on without
@@ -1060,7 +1096,11 @@ def export_cute_kernel_to_c(
     (``CompileEnvironment.limit_input_alignment``): it relies on no pointer
     residue beyond what the export checks.  It may rely on facts the binding
     records of its arguments (its runtime input specializations): the
-    arguments, which lie apart, become pairs that must not overlap; a
+    arguments, which lie apart, become pairs that must not overlap where the
+    kernel may write one of them (two tensors it only reads may overlap:
+    no transformation of Helion's code generation rests on two tensors that
+    nothing writes being apart, since their reads return the same values in
+    any order, cached or staged); a
     tensor's canonical strides hold of every call the export serves, which
     checks every size and the stride of every dimension of more than one
     element (another stride moves no address, and the kernel is given the
@@ -1347,10 +1387,25 @@ def _tensors_in(value: object) -> list[torch.Tensor]:
 _CANONICAL_LAYOUT = "canonical_layout_v2"
 
 
+def _source_value(source: Source, by_name: dict[str, object]) -> object:
+    """The value ``source`` names among the kernel's arguments ``by_name``: a
+    tensor argument (or a part of a container), or a size or a stride of
+    one, as a runtime input specialization's classifier takes it."""
+    from ..._compiler.compile_environment import _replay_tensor_input_source
+
+    if isinstance(source, TensorPropertySource):
+        tensor = cast("torch.Tensor", _replay_tensor_input_source(source.base, by_name))
+        index = cast("int", source.idx)
+        if source.prop == TensorProperty.SIZE:
+            return tensor.size(index)
+        return tensor.stride(index)
+    return _replay_tensor_input_source(source, by_name)
+
+
 def _apart_sources(
     bound: BoundKernel[Any],
     args: Sequence[object],
-    varies: Callable[[Source], bool] | None = None,
+    canonical_holds: Callable[[RuntimeInputSpecialization, object], bool] | None = None,
 ) -> list[tuple[Source, Source]]:
     """The pairs of the kernel's arguments (as sources) that the binding to
     ``args`` found apart, from the runtime input specializations its code
@@ -1358,9 +1413,10 @@ def _apart_sources(
     export cannot preserve, for overlapping arguments and for a placed
     worklist on several devices.
 
-    For an export that serves many sizes (``_c_export_dynamic``), ``varies``
-    names the sizes and strides that vary: canonical strides computed from
-    one hold at the binding's size alone, and are refused."""
+    For an export that serves many sizes (``_c_export_dynamic``),
+    ``canonical_holds`` tells whether a canonical-stride fact, given its
+    result on ``args`` (the binding's), holds at every size served; one that
+    does not is refused."""
     from ..._compiler.compile_environment import _replay_tensor_input_source
     from ..._compiler.cute.grouped_row_placement import PLACED_ROWS_ONE_DEVICE_KEY
     from ..._compiler.cute.memory_ops import (
@@ -1379,6 +1435,7 @@ def _apart_sources(
         PLACED_ROWS_ONE_DEVICE_KEY,
     }
     unsupported = []
+    by_name = dict(zip(bound.kernel.signature.parameters, args, strict=True))
     for key, specialization in specializations.items():
         identity = specialization.classifier_identity
         canonical = (
@@ -1387,8 +1444,14 @@ def _apart_sources(
             and identity[0] == _CANONICAL_LAYOUT
         )
         if canonical:
-            if varies is not None and any(
-                varies(source) for source in specialization.sources
+            if canonical_holds is not None and not canonical_holds(
+                specialization,
+                specialization.classifier(
+                    tuple(
+                        _source_value(source, by_name)
+                        for source in specialization.sources
+                    )
+                ),
             ):
                 unsupported.append(key)
         elif key not in supported:
@@ -1398,7 +1461,6 @@ def _apart_sources(
             "The C export cannot preserve the binding's runtime input "
             f"specializations {sorted(unsupported)}"
         )
-    by_name = dict(zip(bound.kernel.signature.parameters, args, strict=True))
     if PLACED_ROWS_ONE_DEVICE_KEY in specializations:
         specialization = specializations[PLACED_ROWS_ONE_DEVICE_KEY]
         placed = tuple(
@@ -1438,12 +1500,15 @@ def _with_apart(
     args: Sequence[object],
 ) -> CuteLaunch:
     """``launch``, recorded on ``args``, with the pairs of its tensors in the
-    memory of two arguments the binding found apart (``_apart_sources``):
-    the memory the kernel reads and writes of each."""
+    memory of two arguments the binding found apart (``_apart_sources``) of
+    which the kernel may write one (``_written_storages``): the memory the
+    kernel reads and writes of each.  Two arguments the kernel only reads
+    may overlap."""
     from ..._compiler.compile_environment import _replay_tensor_input_source
 
     if not apart:
         return launch
+    written = _written_storages(bound, args)
     by_name = dict(zip(bound.kernel.signature.parameters, args, strict=True))
     positions: dict[StorageWeakRef, list[int]] = {}
     for index, arg in enumerate(launch.args):
@@ -1457,12 +1522,102 @@ def _with_apart(
             cast("torch.Tensor", _replay_tensor_input_source(source, by_name))
             for source in pair
         )
+        if written is not None and not (
+            {
+                StorageWeakRef(left.untyped_storage()),
+                StorageWeakRef(right.untyped_storage()),
+            }
+            & written
+        ):
+            continue
         for a in positions.get(StorageWeakRef(left.untyped_storage()), ()):
             for b in positions.get(StorageWeakRef(right.untyped_storage()), ()):
                 pairs.append((min(a, b), max(a, b)))
     return dataclasses.replace(
         launch, disjoint=tuple(dict.fromkeys((*launch.disjoint, *pairs)))
     )
+
+
+def _written_storages(
+    bound: BoundKernel[Any], args: Sequence[object]
+) -> set[StorageWeakRef] | None:
+    """The storages, among the kernel's arguments ``args``, of the tensors its
+    device code may write: every use of a host tensor in the device code
+    other than as the tensor a load or a prefetch reads counts as a write (a
+    store, an atomic, a barrier, an operation the analysis does not know).
+    A tensor the host code allocates is not among them (the launch takes it
+    as written: ``_argument_facts``).  None when the device code may write
+    memory the analysis cannot place: a tensor that is no argument's view, a
+    store or an atomic through a stack tensor's device pointers, or any other
+    op with side effects but a load, a prefetch and control flow (inline
+    assembly not declared pure, ``hl.inline_triton``, ``hl.triton_kernel``,
+    a distributed copy or barrier: each may write through any address it is
+    given or computes); every pair is then kept."""
+    from ..._compiler.compile_environment import _replay_tensor_input_source
+    from ..._compiler.fx_side_effects import is_impure_node
+    from ..._compiler.loop_dependency_checker import memory_write_target
+    from ..._compiler.loop_dependency_checker import reaches_through_pointers
+    from ...language import _tracing_ops
+    from ...language import memory_ops
+
+    reads = (memory_ops.load, memory_ops.prefetch)
+    env = bound.env
+    by_name = dict(zip(bound.kernel.signature.parameters, args, strict=True))
+    written: set[StorageWeakRef] = set()
+    host = bound.host_function
+    if host is None:
+        return None
+    # Ops with side effects whose accesses the scan below places: loads and
+    # prefetches (reads), stores and atomics (their targets), control flow.
+    placed = (
+        memory_ops.load,
+        memory_ops.prefetch,
+        _tracing_ops._phi,
+        _tracing_ops._for_loop,
+        _tracing_ops._for_loop_step,
+        _tracing_ops._if,
+        _tracing_ops._while_loop,
+    )
+    for graph_info in host.device_ir.graphs:
+        for node in graph_info.graph.nodes:
+            if node.op != "call_function":
+                continue
+            target = memory_write_target(node)
+            if target is not None:
+                if reaches_through_pointers(target):
+                    return None
+            elif node.target not in placed and is_impure_node(
+                node, impure_random=False
+            ):
+                return None
+    for graph_info in host.device_ir.graphs:
+        for node in graph_info.graph.nodes:
+            if (
+                node.op != "call_function"
+                or node.target is not _tracing_ops._host_tensor
+            ):
+                continue
+            if all(
+                user.op == "call_function"
+                and user.target in reads
+                and user.args[:1] == (node,)
+                and node not in tree_leaves((user.args[1:], user.kwargs))
+                for user in node.users
+            ):
+                continue
+            fake = node.meta.get("val")
+            if not isinstance(fake, torch.Tensor):
+                return None
+            if env.tensor_storage_is_compiler_allocated(fake):
+                continue
+            source = env.tensor_storage_input_source(fake)
+            if source is None:
+                return None
+            tensor = _replay_tensor_input_source(source, by_name)
+            if not isinstance(tensor, torch.Tensor):
+                return None
+            written.add(StorageWeakRef(tensor.untyped_storage()))
+    return written
 
 
 def _argument_facts(

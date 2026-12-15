@@ -30,6 +30,7 @@ import helion
 from helion import exc
 from helion._testing import DEVICE
 from helion._testing import skipIfNotCUDA
+from helion._testing.cute_codegen import cpu_bind
 from helion.experimental import cute_export
 from helion.experimental.cute_export import CuteCParameter
 from helion.experimental.cute_export import CuteCScalar
@@ -79,6 +80,62 @@ def test_recording_refuses_unknown_launcher_options() -> None:
 
     with pytest.raises(exc.BackendUnsupported, match="cluster"):
         _c_export._record_launches(host, ())
+
+
+@helion.kernel(backend="cute", autotune_effort="none", static_shapes=True)
+def _prefix_add(k: torch.Tensor, v: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    for tile_n, tile_d in hl.tile(out.size()):
+        out[tile_n, tile_d] = k[tile_n, tile_d] + v[tile_n, tile_d]
+    return out
+
+
+@helion.kernel(backend="cute", autotune_effort="none", static_shapes=True)
+def _stack_store(
+    x: torch.Tensor, dev_ptrs: torch.Tensor, example: torch.Tensor
+) -> None:
+    hl.specialize(dev_ptrs.size(0))
+    for tile_z, tile_c in hl.tile([example.size(0), example.size(1)]):
+        tensors = hl.stacktensor_like(example, dev_ptrs[:])
+        tensors[tile_z, tile_c] = x[tile_z, tile_c][None]
+
+
+@helion.kernel(backend="cute", autotune_effort="none", static_shapes=True)
+def _store_through_addresses(
+    addresses: torch.Tensor, values: torch.Tensor
+) -> torch.Tensor:
+    done = torch.empty_like(values)
+    for tile in hl.tile(values.size(0)):
+        # Inline assembly not declared pure, storing through loaded addresses.
+        done[tile] = hl.inline_asm_elementwise(
+            "st.global.f32 [$1], $2; mov.b32 $0, $2;",
+            "=r,l,r",
+            [addresses[tile], values[tile]],
+            dtype=torch.float32,
+            is_pure=False,
+            pack=1,
+        )
+    return done
+
+
+def test_the_memory_a_kernel_writes() -> None:
+    """The arguments' memory the device code may write (``_written_storages``):
+    a kernel that writes ``out`` from ``k`` and ``v`` writes ``out``'s alone, so
+    the export may let ``k`` and ``v`` overlap.  A store through a stack
+    tensor's device pointers, and inline assembly not declared pure given
+    loaded addresses, reach memory no argument bounds: every pair is kept
+    (None)."""
+    k, v, out = torch.randn(96, 64), torch.randn(96, 64), torch.empty(32, 64)
+    bound = cpu_bind(_prefix_add, (k, v, out))
+    assert _c_export._written_storages(bound, (k, v, out)) == {
+        StorageWeakRef(out.untyped_storage())
+    }
+    x, example = torch.randn(32, 64), torch.empty(32, 64)
+    ptrs = torch.zeros(2, dtype=torch.uint64)
+    bound = cpu_bind(_stack_store, (x, ptrs, example))
+    assert _c_export._written_storages(bound, (x, ptrs, example)) is None
+    addresses, values = torch.zeros(64, dtype=torch.int64), torch.randn(64)
+    bound = cpu_bind(_store_through_addresses, (addresses, values))
+    assert _c_export._written_storages(bound, (addresses, values)) is None
 
 
 def test_a_recorded_launch_knows_its_views_and_allocations() -> None:
