@@ -340,6 +340,10 @@ def test_external_seed_treats_user_tunable_names_as_mapping_keys() -> None:
             {"self": 2, "maxnreg": None},
             {"self": 1, "maxnreg": 64},
         ]
+        for held in ({"maxnreg": 64}, {"self": 1}):
+            pinned = ConfigGeneration(spec, overrides=held)
+            result = pinned.unflatten(pinned.flatten(explicit))
+            assert result.config == explicit.config | held
         # A donor can have dimensions outside this search's own fragments.
         narrowed = create_user_config_spec({"maxnreg": EnumFragment((64, None))})
         (pair,) = ConfigGeneration(narrowed).user_seed_flat_config_pairs([explicit])

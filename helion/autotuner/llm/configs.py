@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 
+from ..config_fragment import EnumFragment
+from ..config_fragment import _same_search_value
 from .parsing import parse_jsonish
 
 if TYPE_CHECKING:
@@ -59,6 +61,14 @@ def validate_sparse_config_shape(
             continue
 
         if field is not None and isinstance(val, list):
+            if isinstance(field, EnumFragment) and any(
+                isinstance(choice, list) for choice in field.choices
+            ):
+                if any(_same_search_value(val, choice) for choice in field.choices):
+                    continue
+                raise ValueError(
+                    f"{key} must be an advertised enum choice, got {val!r}"
+                )
             raise ValueError(f"{key} must be a scalar value, got {val!r}")
 
 
